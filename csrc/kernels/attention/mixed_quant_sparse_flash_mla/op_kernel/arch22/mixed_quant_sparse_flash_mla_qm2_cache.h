@@ -864,7 +864,7 @@ private:
     // unevenly by a raw slot-range cut.
     __aicore__ inline void RankSlicePlan(uint32_t splitIdx, uint32_t splitK)
     {
-        if (cmpTotal_ <= 1U || splitK <= 1U) {
+        if (cmpTotal_ == 0U || splitK <= 1U) {
             return;
         }
         const uint32_t rankBegin =
@@ -879,37 +879,20 @@ private:
             cmpTotal_ = 0U;
             return;
         }
-        // All scratch used here is dead after BuildPlan's own compaction.
-        auto posI = arenaBase_[8192U].ReinterpretCast<int32_t>();
-        LocalTensor<float> posF = arenaBase_[16384U].ReinterpretCast<float>();
-        auto sub = arenaBase_[40960U].ReinterpretCast<int32_t>();
-        LocalTensor<uint8_t> maskLo = arenaBase_[57344U];
-        LocalTensor<uint8_t> maskHi = arenaBase_[57600U];
-        const uint32_t maskU16Cnt = (cmpTotal_ + 15U) >> 4U;
-        PipeBarrier<PIPE_V>();
-        CreateVecIndex(posI, 0, cmpTotal_);
-        PipeBarrier<PIPE_V>();
-        Cast(posF, posI, RoundMode::CAST_RINT, cmpTotal_);
-        PipeBarrier<PIPE_V>();
-        CompareScalar(maskLo, posF, static_cast<float>(static_cast<int32_t>(rankBegin)), CMPMODE::GE, cmpTotal_);
-        CompareScalar(maskHi, posF, static_cast<float>(static_cast<int32_t>(rankEnd)), CMPMODE::LT, cmpTotal_);
-        PipeBarrier<PIPE_V>();
-        And(maskLo.ReinterpretCast<uint16_t>(), maskLo.ReinterpretCast<uint16_t>(),
-            maskHi.ReinterpretCast<uint16_t>(), maskU16Cnt);
-        PipeBarrier<PIPE_V>();
-        uint64_t rsvdCnt = 0ULL;
-        GatherMaskParams gmParams;
-        gmParams.repeatTimes = 1U;
-        gmParams.src0BlockStride = 1U;
-        gmParams.src0RepeatStride = 8U;
-        gmParams.src1RepeatStride = 1U;
-        GatherMask(sub, planUb_[Qm2Ub::PLAN_HEADER_INTS], maskLo.ReinterpretCast<uint32_t>(), true, cmpTotal_,
-                   gmParams, rsvdCnt);
-        PipeBarrier<PIPE_V>();
-        const uint32_t copyCnt = (rankLen + 7U) & ~7U;
-        Adds(planUb_[Qm2Ub::PLAN_HEADER_INTS], sub, 0, copyCnt);
-        SetFlag<HardEvent::V_S>(vToSEvent_[0]);
-        WaitFlag<HardEvent::V_S>(vToSEvent_[0]);
+        if (rankBegin > 0U) {
+            // In-place forward shift in UB (dst < src, non-overlapping): exact
+            // for every cmpTotal_ (1..2048, including <64 / unaligned) and
+            // avoids CompareScalar's 64-element alignment constraint.
+            for (uint32_t i = 0U; i < rankLen; ++i) {
+                planUb_.SetValue(Qm2Ub::PLAN_HEADER_INTS + i,
+                                 planUb_.GetValue(Qm2Ub::PLAN_HEADER_INTS + rankBegin + i));
+            }
+            if ((rankLen & 1U) != 0U) {
+                planUb_.SetValue(Qm2Ub::PLAN_HEADER_INTS + rankLen, 0);
+            }
+            SetFlag<HardEvent::S_V>(sToVEvent_[0]);
+            WaitFlag<HardEvent::S_V>(sToVEvent_[0]);
+        }
         cmpTotal_ = rankLen;
     }
 
