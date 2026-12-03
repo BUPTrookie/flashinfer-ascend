@@ -187,6 +187,11 @@ private:
         uint32_t nAlign = 0U;
         uint32_t slot = 0U;
         uint32_t ring = 0U;
+        // V5 TrackC C1 lookahead: row-invariant tile enumeration so the next
+        // CMP tile's gather can be prefetched one iteration ahead.
+        uint32_t tileIdx = 0U;
+        uint32_t rowOriCount = 0U;
+        uint32_t rowCmpTotal = 0U;
         __gm__ bfloat16_t *kv = nullptr;
         __gm__ uint8_t *score = nullptr;
         __gm__ uint8_t *prob = nullptr;
@@ -465,17 +470,26 @@ private:
 
         uint32_t rawBegin = 0U;
         uint32_t rawLen = data_.cmpTopk;
+        uint32_t rankSplitIdx = 0U;
+        uint32_t rankSplitK = 1U;
         if (splitK > 1U) {
-            const uint32_t topk = data_.cmpTopk;
-            const uint32_t oriBias = (oriCount > 0U && topk >= 512U) ? 128U : 0U;
-            const uint32_t effTotal = topk + oriBias;
-            const uint32_t align = (topk >= 1024U) ? 256U : 64U;
-            rawBegin = SplitCut(splitIdx, splitK, topk, oriBias, effTotal, align);
-            uint32_t rawEnd = SplitCut(splitIdx + 1U, splitK, topk, oriBias, effTotal, align);
-            if (rawEnd < rawBegin) {
-                rawEnd = rawBegin;
+            if (data_.splitRankSlice != 0U) {
+                // Saturated logical index array: every split builds the full
+                // compacted plan and keeps only its exact rank range.
+                rankSplitIdx = splitIdx;
+                rankSplitK = splitK;
+            } else {
+                const uint32_t topk = data_.cmpTopk;
+                const uint32_t oriBias = (oriCount > 0U && topk >= 512U) ? 128U : 0U;
+                const uint32_t effTotal = topk + oriBias;
+                const uint32_t align = (topk >= 1024U) ? 256U : 64U;
+                rawBegin = SplitCut(splitIdx, splitK, topk, oriBias, effTotal, align);
+                uint32_t rawEnd = SplitCut(splitIdx + 1U, splitK, topk, oriBias, effTotal, align);
+                if (rawEnd < rawBegin) {
+                    rawEnd = rawBegin;
+                }
+                rawLen = rawEnd - rawBegin;
             }
-            rawLen = rawEnd - rawBegin;
             if (splitIdx > 0U) {
                 oriCount = 0U;
             }
@@ -485,7 +499,8 @@ private:
         uint32_t cmpTotal = 0U;
         if ASCEND_IS_AIV {
             CrossCoreWaitFlag(PLAN_FREE);
-            cache_.StartRow(batch, row, rows.used, pos, oriLen, cmpLen, planGm_, planSlot, rawBegin, rawLen);
+            cache_.StartRow(batch, row, rows.used, pos, oriLen, cmpLen, planGm_, planSlot, rawBegin, rawLen,
+                            rankSplitIdx, rankSplitK);
             cmpTotal = cache_.CmpTotal();
             CrossCoreSetFlag<MIX_SYNC, PIPE_MTE3>(PLAN_READY);
         } else {
@@ -556,6 +571,9 @@ private:
             info.nActual = remain < kvTile_ ? remain : kvTile_;
         }
         info.nAlign = AlignUp16(info.nActual);
+        info.tileIdx = tile;
+        info.rowOriCount = oriCount;
+        info.rowCmpTotal = cmpTotal;
         info.slot = loop_ & 1U;
         if (info.directOri) {
             info.ring = 0U;
@@ -596,12 +614,25 @@ private:
         TileInfo &stage1 = extra_[(loop_ + 1U) % PRELOAD]; // pushed at loop - 2
         stage0 = cur;
 
+        // V5 TrackC C1 (+ small-B gate): enablePreDequant == 0, splitK == 1,
+        // and q >= 2*blockDim selects the Decode cross-stage split pipeline.
+        // The next tile's first two gather batches are issued between
+        // ProcessVec1's score load and its PIPE_V softmax, so their HBM MTE2
+        // scatter overlaps ProcessVec1Compute and ProcessVec2. Small-B /
+        // Split-K and Prefill (!= 0) keep the monolithic path (zero overhead).
+        const bool splitPipe =
+            (data_.enablePreDequant == 0U && data_.splitK == 1U && data_.queryTokens >= 2U * data_.blockDim);
+        const bool thisPrefetched = upcomingPrefetched_;
+        upcomingPrefetched_ = false;
+
         if (cur.valid) {
             if ASCEND_IS_AIV {
                 if (!cur.directOri) {
                     CrossCoreWaitFlag(KV_FREE);
                     if (cur.useOriRing) {
                         cache_.DecodeOriTile(cur.kv, cur.nActual, cur.nAlign, true);
+                    } else if (splitPipe && thisPrefetched && !cur.oriKind) {
+                        cache_.DecodeTileWithPrefetch(cur.kv, cur.oriKind, cur.cmpStart, cur.nActual, cur.nAlign);
                     } else {
                         cache_.DecodeTile(cur.kv, cur.oriKind, cur.cmpStart, cur.nActual, cur.nAlign);
                     }
@@ -642,8 +673,12 @@ private:
                 v1.firstHead = stage2.firstHead;
                 v1.isFirstTile = stage2.isFirstTile;
                 v1.ignoreSinks = (stage2.splitSlot != nullptr);
-                vector_.ProcessVec1(v1);
-                CrossCoreSetFlag<MIX_SYNC, PIPE_MTE3>(PROB_READY);
+                if (splitPipe) {
+                    vector_.ProcessVec1Load(v1);
+                } else {
+                    vector_.ProcessVec1(v1);
+                    CrossCoreSetFlag<MIX_SYNC, PIPE_MTE3>(PROB_READY);
+                }
             } else {
                 CrossCoreWaitFlag(PROB_READY);
                 Cube::MmTask task{};
@@ -663,6 +698,43 @@ private:
                     cube_.Mm2<bfloat16_t>(task, stage2.prob, stage2.partial);
                     CrossCoreSetFlag<MIX_SYNC, PIPE_FIX>(PARTIAL_READY);
                     CrossCoreSetFlag<MIX_SYNC, PIPE_MTE2>(KV_FREE);
+                }
+            }
+        }
+
+        if (splitPipe) {
+            if ASCEND_IS_AIV {
+                // Issue the NEXT tile's first two gather batches now. Tile 0 of
+                // a row is the ORI tile and is never prefetched; every later
+                // tile is a CMP tile whose gather source is deterministic from
+                // (rowCmpTotal, kvTile). Skipped across row boundaries.
+                if (cur.valid && !cur.directOri) {
+                    const uint32_t totalTiles =
+                        (cur.rowOriCount > 0U ? 1U : 0U) + (cur.rowCmpTotal + kvTile_ - 1U) / kvTile_;
+                    const uint32_t nt = cur.tileIdx + 1U;
+                    if (nt < totalTiles) {
+                        const uint32_t c = nt - (cur.rowOriCount > 0U ? 1U : 0U);
+                        const uint32_t cs = c * kvTile_;
+                        const uint32_t remain = cur.rowCmpTotal > cs ? (cur.rowCmpTotal - cs) : 0U;
+                        const uint32_t na = remain < kvTile_ ? remain : kvTile_;
+                        if (na > 0U) {
+                            cache_.DecodeTilePrefetchNext(false, cs, na);
+                            upcomingPrefetched_ = true;
+                        }
+                    }
+                }
+                if (stage2.valid) {
+                    Vector::Vec1Task v1{};
+                    v1.scoreGm = stage2.score;
+                    v1.probGm = stage2.prob;
+                    v1.nActual = stage2.nActual;
+                    v1.nAlign = stage2.nAlign;
+                    v1.slot = stage2.slot;
+                    v1.firstHead = stage2.firstHead;
+                    v1.isFirstTile = stage2.isFirstTile;
+                    v1.ignoreSinks = (stage2.splitSlot != nullptr);
+                    vector_.ProcessVec1Compute(v1);
+                    CrossCoreSetFlag<MIX_SYNC, PIPE_MTE3>(PROB_READY);
                 }
             }
         }
@@ -732,6 +804,7 @@ private:
     __gm__ uint8_t *mm2Slot_[2] = {nullptr, nullptr};
     __gm__ uint8_t *vec2Slot_[2] = {nullptr, nullptr};
     TileInfo extra_[PRELOAD]{};
+    bool upcomingPrefetched_ = false;
     uint32_t loop_ = 0U;
     uint32_t kvTile_ = KVTILE;
     uint32_t kvRingSeq_ = 0U;

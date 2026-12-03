@@ -197,7 +197,8 @@ public:
     // Builds (lane 0 and lane 1) the per-row CMP token plan and publishes the count.
     __aicore__ inline void StartRow(uint32_t batch, uint64_t row, uint32_t queryLen, uint32_t queryPos, uint32_t oriLen,
                                     uint32_t cmpLen, __gm__ int32_t *planBaseGm, uint32_t planSlot,
-                                    uint32_t cmpSliceBegin = 0U, uint32_t cmpSliceLen = 0xffffffffU)
+                                    uint32_t cmpSliceBegin = 0U, uint32_t cmpSliceLen = 0xffffffffU,
+                                    uint32_t rankSplitIdx = 0U, uint32_t rankSplitK = 1U)
     {
         batch_ = batch;
         row_ = row;
@@ -220,6 +221,9 @@ public:
 
         const uint32_t fullLen = (cmpSliceLen == 0xffffffffU) ? data_.cmpTopk : cmpSliceLen;
         BuildPlan(cmpSliceBegin, fullLen);
+        if (rankSplitK > 1U) {
+            RankSlicePlan(rankSplitIdx, rankSplitK);
+        }
         if (lane_ == 0U) {
             planUb_.SetValue(0, static_cast<int32_t>(cmpTotal_));
             for (uint32_t i = 1U; i < Qm2Ub::PLAN_HEADER_INTS; ++i) {
@@ -541,6 +545,124 @@ public:
         }
     }
 
+    // ---- V5 TrackC C1: cross-stage HBM-gather prefetch (Decode only) ------
+    // During iteration L we issue the first two 32-token gather batches of the
+    // NEXT tile into featRaw_[0/1] right after ProcessVec1's score load. They
+    // stream through MTE2 while ProcessVec1Compute/ProcessVec2 PIPE_V work runs,
+    // so the next DecodeTile starts with two batches already resident and its
+    // cold-start HBM stall is hidden. Only the !preDequant (Decode) path uses
+    // this; Prefill and ORI-ring reuse keep the monolithic DecodeTileBf16.
+    __aicore__ inline void DecodeTilePrefetchNext(bool oriKind, uint32_t cmpStart, uint32_t nActual)
+    {
+        const uint32_t half = nActual / 2U;
+        const uint32_t first = lane_ == 0U ? 0U : half;
+        const uint32_t end = lane_ == 0U ? half : nActual;
+        const uint32_t myCount = end - first;
+        const uint32_t nB = (myCount + BATCH_ROWS - 1U) / BATCH_ROWS;
+        if (nB == 0U) {
+            return;
+        }
+        const uint32_t n0 = myCount < BATCH_ROWS ? myCount : BATCH_ROWS;
+        IssueBatch(oriKind, cmpStart + first, 0U, n0);
+        if (nB > 1U) {
+            const uint32_t n1 = (myCount - BATCH_ROWS < BATCH_ROWS) ? (myCount - BATCH_ROWS) : BATCH_ROWS;
+            IssueBatch(oriKind, cmpStart + first + BATCH_ROWS, 1U, n1);
+        }
+    }
+
+    // Consume the two pre-issued batches for THIS tile and gather the rest.
+    // Mirrors DecodeTileBf16's per-batch pipeline with a 2-slot pre-fill.
+    __aicore__ inline void DecodeTileWithPrefetch(__gm__ bfloat16_t *dst, bool oriKind, uint32_t cmpStart,
+                                                  uint32_t nActual, uint32_t nAlign)
+    {
+        dstGm_.SetGlobalBuffer(dst);
+        dstNopeL_.SetGlobalBuffer(dst);
+        dstNopeR_.SetGlobalBuffer(dst + static_cast<uint64_t>(kvTileRows_) * HALF_DIM);
+        dstRope_.SetGlobalBuffer(dst + static_cast<uint64_t>(kvTileRows_) * NOPE_DIM);
+        const uint32_t half = nActual / 2U;
+        const uint32_t first = lane_ == 0U ? 0U : half;
+        const uint32_t end = lane_ == 0U ? half : nActual;
+        const uint32_t myCount = end - first;
+        const uint32_t nBatches = (myCount + BATCH_ROWS - 1U) / BATCH_ROWS;
+        if (nBatches == 0U) {
+            if (lane_ == 0U && nActual < nAlign) {
+                ZeroPad(nActual, nAlign);
+            }
+            return;
+        }
+        bool out0Busy = false;
+        bool out1Busy = false;
+        auto compactU32 = compact_.ReinterpretCast<uint32_t>();
+        for (uint32_t b = 0U; b < nBatches; ++b) {
+            const uint32_t slot = b & 1U;
+            const uint32_t base = b * BATCH_ROWS;
+            const uint32_t nTok = (myCount - base < BATCH_ROWS) ? (myCount - base) : BATCH_ROWS;
+            WaitFlag<HardEvent::MTE2_V>(mte2ToVEvent_[slot]);
+            Gather(compactU32, scaleRaw_[slot].ReinterpretCast<uint32_t>(), scaleOffs_[0], 0U, nTok * 2U);
+            PipeBarrier<PIPE_V>();
+
+            const uint32_t n0 = nTok < SUB_ROWS ? nTok : SUB_ROWS;
+            if (out0Busy) {
+                WaitFlag<HardEvent::MTE3_V>(mte3ToVEvent_[0]);
+            }
+            DequantBf16Sub(slot, 0U, 0U, n0);
+            SetFlag<HardEvent::V_MTE3>(vToMte3Event_[0]);
+            WaitFlag<HardEvent::V_MTE3>(vToMte3Event_[0]);
+            const uint64_t rowBase = static_cast<uint64_t>(first + base);
+            DataCopyParams nopeHalf0{static_cast<uint16_t>(n0), 16U, 16U, 0U};
+            DataCopy(dstNopeL_[rowBase * HALF_DIM], out_[0], nopeHalf0);
+            DataCopy(dstNopeR_[rowBase * HALF_DIM], out_[0][HALF_DIM], nopeHalf0);
+            DataCopyParams rope0{static_cast<uint16_t>(n0), 4U, 16U, 0U};
+            DataCopy(dstRope_[rowBase * ROPE_DIM], featRaw_[slot][NOPE_DIM].ReinterpretCast<bfloat16_t>(), rope0);
+            SetFlag<HardEvent::MTE3_V>(mte3ToVEvent_[0]);
+            out0Busy = true;
+
+            if (nTok > SUB_ROWS) {
+                const uint32_t n1 = nTok - SUB_ROWS;
+                if (out1Busy) {
+                    WaitFlag<HardEvent::MTE3_V>(mte3ToVEvent_[1]);
+                }
+                DequantBf16Sub(slot, SUB_ROWS, 1U, n1);
+                SetFlag<HardEvent::V_MTE3>(vToMte3Event_[1]);
+                WaitFlag<HardEvent::V_MTE3>(vToMte3Event_[1]);
+                DataCopyParams nopeHalf1{static_cast<uint16_t>(n1), 16U, 16U, 0U};
+                DataCopy(dstNopeL_[(rowBase + SUB_ROWS) * HALF_DIM], out_[1], nopeHalf1);
+                DataCopy(dstNopeR_[(rowBase + SUB_ROWS) * HALF_DIM], out_[1][HALF_DIM], nopeHalf1);
+                DataCopyParams rope1{static_cast<uint16_t>(n1), 4U, 16U, 0U};
+                DataCopy(dstRope_[(rowBase + SUB_ROWS) * ROPE_DIM],
+                         featRaw_[slot][SUB_ROWS * FEAT_BYTES + NOPE_DIM].ReinterpretCast<bfloat16_t>(), rope1);
+                SetFlag<HardEvent::MTE3_V>(mte3ToVEvent_[1]);
+                out1Busy = true;
+            }
+
+            SetFlag<HardEvent::MTE3_MTE2>(mte3ToMte2Event_[slot]);
+            SetFlag<HardEvent::V_MTE2>(vToMte2Event_[slot]);
+            // Both ring slots were pre-filled; refill this slot only after its
+            // consumer retired, keeping 2 batches in flight.
+            if (b + 2U < nBatches) {
+                WaitFlag<HardEvent::MTE3_MTE2>(mte3ToMte2Event_[slot]);
+                WaitFlag<HardEvent::V_MTE2>(vToMte2Event_[slot]);
+                const uint32_t nb = (b + 2U) * BATCH_ROWS;
+                const uint32_t nTokIss = (myCount - nb < BATCH_ROWS) ? (myCount - nb) : BATCH_ROWS;
+                IssueBatch(oriKind, cmpStart + first + nb, slot, nTokIss);
+            }
+        }
+        if (out0Busy) {
+            WaitFlag<HardEvent::MTE3_V>(mte3ToVEvent_[0]);
+        }
+        if (out1Busy) {
+            WaitFlag<HardEvent::MTE3_V>(mte3ToVEvent_[1]);
+        }
+        const uint32_t drain = nBatches < 2U ? nBatches : 2U;
+        for (uint32_t d = 0U; d < drain; ++d) {
+            WaitFlag<HardEvent::V_MTE2>(vToMte2Event_[d]);
+            WaitFlag<HardEvent::MTE3_MTE2>(mte3ToMte2Event_[d]);
+        }
+        if (lane_ == 0U && nActual < nAlign) {
+            ZeroPad(nActual, nAlign);
+        }
+    }
+
 private:
     __aicore__ inline static float BitsToFloat(uint32_t bits)
     {
@@ -733,6 +855,62 @@ private:
         if (cmpTotal_ > 1U && data_.cmpPhysicalBlocks > 24000U) {
             BucketPlan32();
         }
+    }
+
+    // V5 Track A (Split-KV rank slicing): keep only the compacted-plan rank
+    // range [s*cnt/K, (s+1)*cnt/K). Every split builds the identical full plan
+    // first, so the partition is deterministic across cores. A saturated
+    // logical index array (cmpS2Size < cmpTopk) is otherwise split very
+    // unevenly by a raw slot-range cut.
+    __aicore__ inline void RankSlicePlan(uint32_t splitIdx, uint32_t splitK)
+    {
+        if (cmpTotal_ <= 1U || splitK <= 1U) {
+            return;
+        }
+        const uint32_t rankBegin =
+            static_cast<uint32_t>((static_cast<uint64_t>(splitIdx) * cmpTotal_) / splitK);
+        const uint32_t rankEnd =
+            static_cast<uint32_t>((static_cast<uint64_t>(splitIdx + 1U) * cmpTotal_) / splitK);
+        const uint32_t rankLen = rankEnd - rankBegin;
+        if (rankBegin == 0U && rankEnd == cmpTotal_) {
+            return;
+        }
+        if (rankLen == 0U) {
+            cmpTotal_ = 0U;
+            return;
+        }
+        // All scratch used here is dead after BuildPlan's own compaction.
+        auto posI = arenaBase_[8192U].ReinterpretCast<int32_t>();
+        LocalTensor<float> posF = arenaBase_[16384U].ReinterpretCast<float>();
+        auto sub = arenaBase_[40960U].ReinterpretCast<int32_t>();
+        LocalTensor<uint8_t> maskLo = arenaBase_[57344U];
+        LocalTensor<uint8_t> maskHi = arenaBase_[57600U];
+        const uint32_t maskU16Cnt = (cmpTotal_ + 15U) >> 4U;
+        PipeBarrier<PIPE_V>();
+        CreateVecIndex(posI, 0, cmpTotal_);
+        PipeBarrier<PIPE_V>();
+        Cast(posF, posI, RoundMode::CAST_RINT, cmpTotal_);
+        PipeBarrier<PIPE_V>();
+        CompareScalar(maskLo, posF, static_cast<float>(static_cast<int32_t>(rankBegin)), CMPMODE::GE, cmpTotal_);
+        CompareScalar(maskHi, posF, static_cast<float>(static_cast<int32_t>(rankEnd)), CMPMODE::LT, cmpTotal_);
+        PipeBarrier<PIPE_V>();
+        And(maskLo.ReinterpretCast<uint16_t>(), maskLo.ReinterpretCast<uint16_t>(),
+            maskHi.ReinterpretCast<uint16_t>(), maskU16Cnt);
+        PipeBarrier<PIPE_V>();
+        uint64_t rsvdCnt = 0ULL;
+        GatherMaskParams gmParams;
+        gmParams.repeatTimes = 1U;
+        gmParams.src0BlockStride = 1U;
+        gmParams.src0RepeatStride = 8U;
+        gmParams.src1RepeatStride = 1U;
+        GatherMask(sub, planUb_[Qm2Ub::PLAN_HEADER_INTS], maskLo.ReinterpretCast<uint32_t>(), true, cmpTotal_,
+                   gmParams, rsvdCnt);
+        PipeBarrier<PIPE_V>();
+        const uint32_t copyCnt = (rankLen + 7U) & ~7U;
+        Adds(planUb_[Qm2Ub::PLAN_HEADER_INTS], sub, 0, copyCnt);
+        SetFlag<HardEvent::V_S>(vToSEvent_[0]);
+        WaitFlag<HardEvent::V_S>(vToSEvent_[0]);
+        cmpTotal_ = rankLen;
     }
 
     // Exact compaction. Returns the number of packed entries so the AIC and

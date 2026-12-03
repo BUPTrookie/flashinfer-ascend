@@ -76,6 +76,26 @@ public:
     static constexpr uint32_t TMP_BYTES_PRE = 12288U;
     static constexpr uint32_t TILING_CACHE_SLOTS = 8U;
 
+    // V5 TrackC C1 (Decode cross-stage MTE2 // Vec1+Vec2 overlap): the Decode
+    // progression keeps the Vec0 MTE2 double buffer (featRaw_[0/1] +
+    // scaleRaw_[0/1]) pinned in [0 .. 45056). Everything ProcessVec1 /
+    // ProcessVec2 touch is relocated to [45056 .. 143360), so an in-flight
+    // DecodeTile gather (writing featRaw_) can stream concurrently with the
+    // ProcessVec1/ProcessVec2 PIPE_V work without aliasing. Layout (Vec1 and
+    // Vec2 are sequential, so their extents may alias):
+    //   Vec1: scoreA_ [45056,110592) 64 KiB, tmpUb_/probA_ [110592,143360) 32 KiB
+    //   Vec2: acc/scoreA_ [45056,77824), prev/scoreB_ [77824,110592),
+    //         probA_ [110592,126976)
+    static constexpr uint32_t OFF_DEC_SCORE_A = 45056U;  // 64 KiB (Vec1) / 32 KiB (Vec2 acc)
+    static constexpr uint32_t OFF_DEC_SCORE_B = 77824U;  // 32 KiB (Vec2 prev)
+    static constexpr uint32_t OFF_DEC_TMP = 110592U;     // 32768 B softmax tmp (Vec1)
+    static constexpr uint32_t OFF_DEC_PROB_A = 110592U;  // bf16 prob (aliases dead tmp / Vec2 prev+)
+    static constexpr uint32_t TMP_BYTES_DEC = 32768U;
+    static_assert(OFF_DEC_SCORE_A + 65536U == OFF_DEC_TMP, "Vec1 scoreA/tmp must be contiguous");
+    static_assert(OFF_DEC_TMP + TMP_BYTES_DEC == OFF_STATE, "Vec1 tmp must end exactly at STATE");
+    static_assert(OFF_DEC_SCORE_B + 32768U == OFF_DEC_TMP, "Vec2 prev must abut tmp");
+    static_assert(OFF_DEC_SCORE_A >= 45056U, "Decode Vec scratch must not alias featRaw_");
+
     __aicore__ inline void Init(TPipe &pipe, LocalTensor<uint8_t> arena, uint32_t mTile, float softmaxScale,
                                 uint32_t hasSinks, __gm__ float *sinks, uint32_t lane, bool useInUbAcc = false)
     {
@@ -84,14 +104,23 @@ public:
         lane_ = lane & 1U;
         useInUbAcc_ = useInUbAcc;
         rowsPerCall_ = useInUbAcc_ ? ROWS_PER_CALL_PRE : ROWS_PER_CALL;
-        tmpBytes_ = useInUbAcc_ ? TMP_BYTES_PRE : TMP_BYTES;
+        tmpBytes_ = useInUbAcc_ ? TMP_BYTES_PRE : TMP_BYTES_DEC;
         scale_ = softmaxScale;
         hasSinks_ = hasSinks;
         laneRow_ = lane_ * laneHeads_;
-        scoreA_ = arena[OFF_SCORE_A].ReinterpretCast<float>();
-        scoreB_ = arena[OFF_SCORE_B].ReinterpretCast<float>();
-        tmpUb_ = arena[useInUbAcc_ ? OFF_TMP_PRE : OFF_TMP].ReinterpretCast<uint8_t>();
-        probA_ = arena[useInUbAcc_ ? OFF_PROB_A_PRE : OFF_PROB_A].ReinterpretCast<bfloat16_t>();
+        if (useInUbAcc_) {
+            scoreA_ = arena[OFF_SCORE_A].ReinterpretCast<float>();
+            scoreB_ = arena[OFF_SCORE_B].ReinterpretCast<float>();
+            tmpUb_ = arena[OFF_TMP_PRE].ReinterpretCast<uint8_t>();
+            probA_ = arena[OFF_PROB_A_PRE].ReinterpretCast<bfloat16_t>();
+        } else {
+            // Decode: relocate all Vec1/Vec2 scratch above the Vec0 MTE2
+            // double buffer so it is disjoint from featRaw_[0/1]+scaleRaw_[0/1].
+            scoreA_ = arena[OFF_DEC_SCORE_A].ReinterpretCast<float>();
+            scoreB_ = arena[OFF_DEC_SCORE_B].ReinterpretCast<float>();
+            tmpUb_ = arena[OFF_DEC_TMP].ReinterpretCast<uint8_t>();
+            probA_ = arena[OFF_DEC_PROB_A].ReinterpretCast<bfloat16_t>();
+        }
         probB_ = arena[OFF_PROB_B].ReinterpretCast<bfloat16_t>();
         outHalf_ = arena[OFF_OUT_HALF_PRE].ReinterpretCast<bfloat16_t>();
         accUb_[0] = arena[OFF_ACC_UB_0].ReinterpretCast<float>();
@@ -217,6 +246,67 @@ public:
             EmitProbAndSyncStart(t, base, elem);
             EmitProbSyncFinish();
         }
+    }
+
+    // V5 TrackC C1: split Vec1 around the score MTE2 load so a DecodeTile
+    // gather (2 x 32-token HBM batches into featRaw_) can be issued between
+    // the load and the PIPE_V softmax, overlapping HBM MTE2 with Vec1 V work.
+    // The Decode layout guarantees laneHeads_ <= rowsPerCall_ (single block).
+    __aicore__ inline void ProcessVec1Load(const Vec1Task &t)
+    {
+        const uint32_t n = (laneHeads_ < rowsPerCall_) ? laneHeads_ : rowsPerCall_;
+        const uint32_t elem = n * t.nAlign;
+        GlobalTensor<float> scoreGm;
+        scoreGm.SetGlobalBuffer(reinterpret_cast<__gm__ float *>(t.scoreGm));
+        DataCopy(scoreA_, scoreGm[static_cast<uint64_t>(laneRow_) * t.nAlign], elem);
+        SetFlag<HardEvent::MTE2_V>(mte2ToV_);
+        vec1N_ = n;
+        vec1Elem_ = elem;
+    }
+
+    __aicore__ inline void ProcessVec1Compute(const Vec1Task &t)
+    {
+        const uint32_t n = vec1N_;
+        const uint32_t elem = vec1Elem_;
+        WaitFlag<HardEvent::MTE2_V>(mte2ToV_);
+
+        Muls(scoreA_, scoreA_, scale_, elem);
+        if (t.isFirstTile) {
+            Duplicate(sumDefault_, DEFAULT_SUM, n);
+        }
+        PipeBarrier<PIPE_V>();
+        if (t.nActual < t.nAlign) {
+            SetInfInBlk(scoreA_, n, t.nAlign, static_cast<int64_t>(t.nActual), static_cast<int64_t>(t.nAlign) - 1);
+            PipeBarrier<PIPE_V>();
+        }
+
+        const uint32_t stateBase = t.slot * MAX_SLOT_HEADS;
+        LocalTensor<float> inSum;
+        LocalTensor<float> inMax;
+        if (t.isFirstTile) {
+            inSum = sumDefault_;
+            inMax = t.ignoreSinks ? maxNoSinkDefault_ : maxDefault_[t.firstHead + laneRow_];
+        } else {
+            const uint32_t prevBase = (t.slot ^ 1U) * MAX_SLOT_HEADS;
+            inSum = sumUb_[prevBase];
+            inMax = maxUb_[prevBase];
+        }
+        SoftMaxShapeInfo shape{n, t.nAlign, n, t.nAlign};
+        if ((n & 7U) == 0U && (t.nAlign & 63U) == 0U) {
+            const SoftMaxTiling tiling = GetSoftmaxTiling(n, t.nAlign, true);
+            SoftmaxFlashV2<float, true, true, true, false, SOFTMAX_CFG>(
+                scoreA_, sumUb_[stateBase], maxUb_[stateBase], scoreA_, expUb_[stateBase], inSum, inMax, tmpUb_,
+                tiling, shape);
+        } else {
+            const SoftMaxTiling tiling = GetSoftmaxTiling(n, t.nAlign, false);
+            SoftmaxFlashV2<float, true, true, false, false, SOFTMAX_CFG>(
+                scoreA_, sumUb_[stateBase], maxUb_[stateBase], scoreA_, expUb_[stateBase], inSum, inMax, tmpUb_,
+                tiling, shape);
+        }
+        PipeBarrier<PIPE_V>();
+
+        EmitProbAndSyncStart(t, 0U, elem);
+        EmitProbSyncFinish();
     }
 
     // ---- Vec2: partial -> running accumulator -> attention out -------------
@@ -826,6 +916,8 @@ private:
     uint32_t headBase_ = 0U;
     uint32_t hasSinks_ = 0U;
     uint32_t tmpBytes_ = TMP_BYTES;
+    uint32_t vec1N_ = 0U;
+    uint32_t vec1Elem_ = 0U;
     bool useInUbAcc_ = false;
     __gm__ float *sinksGm_ = nullptr;
     float scale_ = 0.0f;

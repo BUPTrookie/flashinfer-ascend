@@ -272,7 +272,7 @@ ge::graphStatus TilingMixedQuantSparseFlashMla(gert::TilingContext* context)
             static_cast<double>(data->queryTokens) * static_cast<double>(effTokPerQ) /
             static_cast<double>(reuseDenom);
         const double minRatio = (wsKv <= (96ULL << 20)) ? 4.0 : 6.0;
-        if (data->queryTokens >= 2ULL * mixCores && wsKv <= cap && reuseRatio >= minRatio) {
+        if (data->queryTokens >= static_cast<uint64_t>(mixCores) && wsKv <= cap && reuseRatio >= minRatio) {
             data->enablePreDequant = 1U;
         }
     }
@@ -283,8 +283,10 @@ ge::graphStatus TilingMixedQuantSparseFlashMla(gert::TilingContext* context)
     data->splitRowBegin = static_cast<uint32_t>(data->queryTokens);
     data->splitSlotBytes = 0U;
     data->splitKvOffset = 0ULL;
+    data->splitRankSlice = 0U;
     uint32_t blockDim = mixCores;
-    if (data->enablePreDequant == 0U && data->queryTokens > 0ULL && maxOriS2 > 1024ULL && maxCmpS2 > 1024ULL) {
+    if (data->enablePreDequant == 0U && (data->cmpMaskMode == 0U || data->cmpMaskMode == 3U) &&
+        data->queryTokens > 0ULL && data->cmpTopk >= 512U && maxOriS2 >= 1024ULL && maxCmpS2 >= 1024ULL) {
         auto maxTokForSplit = [](uint32_t s, uint32_t topk) -> uint32_t {
             const uint32_t oriBias = (topk >= 512U) ? 128U : 0U;
             const uint32_t effTotal = topk + oriBias;
@@ -313,18 +315,33 @@ ge::graphStatus TilingMixedQuantSparseFlashMla(gert::TilingContext* context)
             return worst;
         };
         const uint64_t q = data->queryTokens;
+        // Saturated logical index array (maxCmpS2 <= topk): only maxCmpS2 slots
+        // can ever be valid, so score the split by the real token count and
+        // slice the compacted plan by rank at runtime (splitRankSlice) instead
+        // of by raw slot range.
+        const bool saturated = maxCmpS2 < static_cast<uint64_t>(data->cmpTopk);
+        const uint32_t effTopk =
+            saturated ? static_cast<uint32_t>(maxCmpS2) : data->cmpTopk;
         if (q <= mixCores) {
             uint32_t bestS = 1U;
-            uint64_t bestScore = data->cmpTopk + 128ULL;
+            uint64_t bestScore = static_cast<uint64_t>(effTopk) + 128ULL;
             for (uint32_t s = 2U; s <= 5U; ++s) {
                 const uint64_t waves = (q * s + mixCores - 1ULL) / mixCores;
-                const uint64_t score = waves * static_cast<uint64_t>(maxTokForSplit(s, data->cmpTopk));
+                const uint64_t score = waves * static_cast<uint64_t>(maxTokForSplit(s, effTopk));
                 if (score * 100ULL < bestScore * 85ULL) {
                     bestScore = score;
                     bestS = s;
                 }
             }
             if (bestS > 1U) {
+                // Never split below one kvTile of real tokens per task: extra
+                // splits then add no pipeline overlap but do add a softmax
+                // partial (and a merge rescale) per row.
+                const uint32_t minSForOneTile =
+                    (effTopk + KV_TILE_DECODE - 1U) / KV_TILE_DECODE;
+                if (bestS > minSForOneTile && minSForOneTile >= 2U) {
+                    bestS = minSForOneTile;
+                }
                 data->splitK = bestS;
                 data->splitRowBegin = 0U;
                 blockDim = mixCores;
@@ -340,6 +357,9 @@ ge::graphStatus TilingMixedQuantSparseFlashMla(gert::TilingContext* context)
                 }
             }
         }
+    }
+    if (data->splitK > 1U && maxCmpS2 < static_cast<uint64_t>(data->cmpTopk)) {
+        data->splitRankSlice = 1U;
     }
     if (data->enablePreDequant == 0U && data->splitK == 1U &&
         data->queryTokens > 0ULL && data->queryTokens < 2ULL * mixCores) {
@@ -366,7 +386,17 @@ ge::graphStatus TilingMixedQuantSparseFlashMla(gert::TilingContext* context)
     data->blockDim = blockDim;
 
     const bool preDequantL1 = (data->enablePreDequant != 0U);
-    const uint32_t kvTile = preDequantL1 ? KV_TILE_PREDEQ : KV_TILE_DECODE;
+    // V5 Track A: rank-sliced (saturated, maxCmpS2 < cmpTopk) Decode slices
+    // are <= 1k real tokens per task. A 256-token tile both balances them into
+    // <= 2 tiles and keeps 50% of each tile resident in l1Hold_; it also cuts
+    // the per-split softmax renormalisation error enough to stay inside the
+    // CANN same-precision comparator at S2=1k. Raw-slot sliced large-S2 Decode
+    // is faster at 512 and keeps the V4 tile geometry bit-for-bit.
+    constexpr uint32_t KV_TILE_RANK_SLICE = 256U;
+    const uint32_t kvTile = preDequantL1 ? KV_TILE_PREDEQ
+                                         : ((data->splitK > 1U && data->splitRankSlice != 0U)
+                                                ? KV_TILE_RANK_SLICE
+                                                : KV_TILE_DECODE);
     const uint32_t kvRingAlloc = preDequantL1 ? KV_RING_ALLOC_PREDEQ : KV_RING_ALLOC_DECODE;
     data->kvTile = kvTile;
 

@@ -91,6 +91,11 @@ struct MixedQuantSparseFlashMlaQm2TilingData {
     uint32_t splitRowBegin;
     uint32_t splitSlotBytes;
     uint64_t splitKvOffset;
+    // V5 Track A: when the logical CMP index array is saturated (maxCmpS2 <
+    // cmpTopk) a raw slot-range cut is very unbalanced. With this flag each
+    // split instead builds the full compacted plan once and keeps its exact
+    // rank range [s*cnt/K, (s+1)*cnt/K), giving perfectly even KV work.
+    uint32_t splitRankSlice;
     uint32_t hasMetadata;
 };
 
